@@ -59,7 +59,9 @@ import (
 //
 // 2026-11-17 修正：在 v2.11.6 基础上摘取 v2.11.7 的 QoderCN 到期，并新增
 // 豆包（doubao）与 WPS 灵犀（lingxi）两个内建渠道（移植上游 v2.12.0 对应包）。
-const Version = "2.12.0"
+// 2026-11-23：摘取 v2.13.0 的三条通用修复（请求级 4xx 日志、刷新失败标 stale、
+// 关闭期间费率刷新守卫），版本号 2.12.0 → 2.12.1；不整体对齐 v2.13.0。
+const Version = "2.12.1"
 
 const (
 	loginTimeout   = 5 * time.Minute
@@ -2015,6 +2017,9 @@ func (a *App) creditSnapshot(rt *Runtime, au *auth.Auth) (remain int64, items []
 		remain, items, err = rt.Upstream.UserResourceDetail(au)
 	}
 	if err != nil {
+		// 保留上次快照的旧值，但标记为「待刷新」（D5）：只留旧数字会让用户把它当实时余额，
+		// 而「刷新积分」失败只有一条瞬时的 toast。**不得**写 0（会被读成「额度用光」）。
+		rt.Pool.MarkCreditStale(au.UID)
 		return 0, nil, 0, 0, err
 	}
 	_, unusable = provider.Summarize(items)
@@ -4379,6 +4384,11 @@ func (a *App) staticModelFallback() map[provider.Kind][]provider.ModelInfo {
 // RefreshPricing 从所有已接入渠道拉取最新定价并更新缓存。
 // 并发调用会被丢弃（已有一次在跑）——启动刷新与面板「刷新」可能重叠。
 func (a *App) RefreshPricing() {
+	// 关闭流程中不再发起刷新：所有触发点都是 `go` 出去的，Close 之后才被调度到的那一个
+	// 会做无谓的上游请求并落盘，与退出/测试目录清理抢文件（与 waitRefresh 同源纪律）。
+	if a.closed.Load() {
+		return
+	}
 	a.pricingMu.Lock()
 	if a.pricingBusy {
 		a.pricingMu.Unlock()
@@ -4485,6 +4495,11 @@ func (a *App) loadPricingCache() {
 
 // savePricingCache 持久化定价缓存到文件。
 func (a *App) savePricingCache() {
+	// 判定与写入必须同在 refreshMu 之下：先判后放锁会留下「刚判完就被 Close 置位」的窗口，
+	// 而 Close 之后写文件就是「与退出/测试目录清理抢文件」的根因（见 waitRefresh 的说明）。
+	// Close 的 waitRefresh 也取这把锁，所以 Close 返回之后不可能再出现这里的写入。
+	a.refreshMu.Lock()
+	defer a.refreshMu.Unlock()
 	if a.closed.Load() {
 		return // 关闭后不再落盘（见 App.closed）
 	}

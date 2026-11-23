@@ -996,6 +996,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// ⚠️ ErrImageInvalid 与 ErrBadParams 的 ErrKind 注释早已写着「不罚号不轮转」，
 					// 但本 case 曾漏掉它们 ⇒ 落到 default 做 NoteError 计数，等于拿客户端的问题
 					// 惩罚健康账号（2026-10-19 摘取上游修复）。
+					//
+					// 2026-11-23 摘取上游 R159/R160：这条路径此前一行日志都不写，只回写响应体。
+					// 实测事故——小浣熊（raccoon）上游按 content_filter 拒绝请求时，网关侧
+					// data/app.log 全量零命中，只能靠反查客户端会话记录才定住「400 是上游报的
+					// 还是网关报的」。请求级错误不罚号，但它确实发生了，必须留证据：
+					// 记 status + kind + 上游原文摘要，并标注「不罚号、不轮换」。
+					// 只记日志，判定/冷却/透传行为一字未改。
+					log.Printf("upstream error platform=%s uid=%s model=%s status=%d kind=%s body=%s（请求级错误：不罚号、不轮换，原样透传）",
+						rt.Kind, acct.UID, model, status, kind, truncateBody(respBody))
 					transparentError(w, status, respBody)
 					return
 				case provider.ErrModelBlocked:

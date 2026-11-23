@@ -1708,3 +1708,34 @@ git tag vX.Y.Z && git push origin vX.Y.Z
   灵犀 CDP 需本机浏览器，均未在本次环境跑通端到端；② 豆包工具协议/会话焚化与灵犀
   `ppt_outline_text` 的真实上游行为沿用上游实测结论，本仓未复验；③ 前端产物已 `npm run build`，
   但 `web-app/` 是 gitignore 产物，换机/CI 必须重新构建。
+
+### L26 2026-11-23 摘取上游 v2.13.0 的三条通用小修（不整体对齐）
+
+- **范围（所有者「按照推荐的来」）**：评估 v2.12.1 / v2.13.0 后只摘三条与现有渠道、
+  退出路径相关的通用修复；**不引入** ModelScope / ChatGPT Web 两个新渠道，**不摘**
+  签到按日去重（会吞掉本仓 09:00/09:20/21:00 的后两个时段）与 CodeArts / Loomy /
+  千问办公（本仓无对应账号）。在用五渠道（workbuddy / traework / qodercn / raccoon /
+  lingxi）在 v2.12.0→v2.13.0 之间无代码改动。
+- **请求级 4xx 日志（上游 c102d5c / R159，v2.12.1）**：`internal/server/handler.go`
+  的「内容拦截 / 上下文超限 / 图片无效 / 坏参数 / 上游请求级拒绝」分支此前只调
+  `transparentError`，一行日志都不写。现补
+  `upstream error platform=… uid=… model=… status=… kind=… body=…（请求级错误：不罚号、不轮换，原样透传）`；
+  判定 / 冷却 / 透传行为零改动。回归 `internal/server/upstream_error_log_test.go`
+  （单 kind 全字段 + 五种 kind 全覆盖）。
+- **刷新失败标 stale（上游 99ff7fb / D5）**：`internal/pool` 新增 `MarkCreditStale`
+  （保留旧值、只置 `credits_stale`，重复失败不重复落盘）；`App.creditSnapshot` 失败分支
+  调用，面板显示「待刷新」而不是把旧数字当实时余额；成功 `SetCreditDetail` 照旧清除。
+  回归 `internal/pool/credit_stale_test.go`、`internal/app/credit_stale_test.go`。
+- **关闭期间费率刷新守卫（上游 65113f0）**：`RefreshPricing` 入口检查 `closed`（晚到的
+  goroutine 不再打上游）；`savePricingCache` 把 `closed` 判定与 `os.WriteFile` 一起放进
+  `refreshMu`。本仓 `closed` 是 `atomic.Bool`，`Close` 的 `waitRefresh` 也取 `refreshMu`，
+  故 Close 返回后不可能再有落盘。回归 `internal/app/pricing_close_test.go` 2 例
+  （Close 后调用：零上游、零文件；在飞刷新放行后：不写文件）。
+- **版本号**：`internal/app/app.go` 的 `Version` `2.12.0` → **`2.12.1`**（本仓自用版本；
+  未采纳上游 v2.12.1 的 CodeArts 修复，因其渠道本仓未接入）。
+- **验证**：`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全绿；前端源码未改，
+  但 `TestEmbeddedWebAppIsARealPanel` 发现 `web-app/` 产物早于 `webui/src`，已按闸门提示
+  `npm --prefix cmd/wild-work/webui run build` 重建一次（产物 gitignore），`npm run check`
+  13 场景通过。
+- **未做/待办**：`dist/wild-work-linux` 未重建、生产未重启（运行中会 ETXTBSY；重启需
+  所有者点头）。重启后 `/api/auth/state` 应回 `version=2.12.1`。

@@ -91,6 +91,9 @@ var uiWantsState = []string{
 	"loop_guard",
 	// body_log 自 L18 起被 Settings.jsx 的「请求体摘要」开关读取（Go 漏发 ⇒ 开关恒 off）。
 	"body_log",
+	// repair_tool_pairing 自 L27（R173）起被 Settings.jsx 的「悬空工具调用修补」开关读取。
+	// 面板判据是 `state.repair_tool_pairing !== false`，Go 侧漏发同样是「恒显示开」的静默错。
+	"repair_tool_pairing",
 	// reasoning_efforts / custom_channels 自 v2.7.3（R63/R66）起被 Settings.jsx 读取
 	// （思考强度编辑区与自定义渠道编辑区）。同理必须进表：Go 侧漏发时面板读出空对象，
 	// 编辑区画成「未配置」而实际配置是别的 —— 静默的错。

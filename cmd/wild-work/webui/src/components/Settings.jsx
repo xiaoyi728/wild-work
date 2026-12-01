@@ -194,6 +194,8 @@ export default function Settings({ state, onClose, onSaved, onToast, onEnsureSes
   const [autostart, setAutostart] = useState(!!state.autostart);
   // 思考链防癫：后端缺省（旧 config.json 无 features 段）按开启显示，与 config.Default() 一致。
   const [loopGuard, setLoopGuard] = useState(state.loop_guard !== false);
+  // 悬空 tool_call 修补（R173/L27）：缺省按开启显示，与 config.Default() 的 true 一致。
+  const [repairPairing, setRepairPairing] = useState(state.repair_tool_pairing !== false);
   // 临期口径（R112b）：只认 1/2/7，非法/缺省回退 1 天（与后端 config.IsExpiringDays 同口径）。
   const EXPIRING_DEF = 1;
   const normExpDays = (n) => (n === 1 || n === 2 || n === 7) ? n : EXPIRING_DEF;
@@ -748,6 +750,13 @@ export default function Settings({ state, onClose, onSaved, onToast, onEnsureSes
         } catch (e) { onToast(e.message); return; }
       }
 
+      // 4.5b) 悬空 tool_call 修补开关（独立端点即时生效；只影响转发前的请求体修补）
+      if (repairPairing !== (state.repair_tool_pairing !== false)) {
+        try {
+          await api('/api/config/repair_tool_pairing', { on: repairPairing });
+        } catch (e) { onToast(e.message); return; }
+      }
+
       // 4.6) 模型降级链：底部「保存」与区块内「保存降级链」同源提交。
       // 否则「添加规则 → 点底部保存」会关窗并丢掉规则（草稿也一并收编）。
       // 未变更则不发请求，避免每次改监听都重写一遍降级链。
@@ -961,6 +970,15 @@ export default function Settings({ state, onClose, onSaved, onToast, onEnsureSes
                 <span className="slider"></span>
               </label>
               <span className="hint" style={{ marginLeft: 8 }}>检测模型思维链死循环，命中即中断；不罚账号</span>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <label className="lbl wide" title="客户端历史里「assistant 声明了 tool_calls 但没有对应 tool 结果」（上游断流残留）会让上游整体拒收（workbuddy 11148），整个会话报废且换模型无效。开启后网关在转发前补合成结果、删除孤儿结果、重排被隔断的结果——断流最多损失一步（重试即续）。配对完整时零改动。">悬空工具调用修补</label>
+              <label className="switch">
+                <input type="checkbox" id="chkRepairToolPairing" checked={repairPairing}
+                       onChange={(e) => setRepairPairing(e.target.checked)} />
+                <span className="slider"></span>
+              </label>
+              <span className="hint" style={{ marginLeft: 8 }}>断流残留的残缺工具调用自动补全；不建议关闭</span>
             </div>
             <div className="row" style={{ marginTop: 8 }}>
               <label className="lbl wide" title="把每次请求的上下文构成摘要写入 data/ledger/body-trace-*.jsonl（含消息前 200 字预览），用于定位上下文膨胀；默认关闭">请求体摘要</label>

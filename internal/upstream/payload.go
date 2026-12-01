@@ -44,11 +44,12 @@ func prepareBodyInner(src []byte) []byte {
 	normalizeToolChoice(obj)
 	normalizeRoles(obj) // developer → system（上游对 developer 角色触发内容过滤误杀）
 
-	// tool 配对两步（见 tool_pairing.go）：先重排再清理。所有模型一律执行（独立于
-	// deepseek-only 的 sanitize 开关）。这是「让请求通过」的安全网——不完整配对的
-	// tool_calls/tool 结果会让上游对之后每条消息都返 400，必须先行剔除；
-	// 插在结果中间的非 tool 消息（Codex image_resize_notice）同样判配对断裂，
-	// 先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
+	// tool 配对修补（见 tool_pairing.go）：server 层已在转发前调过 upstream.RepairToolPairing
+	// （覆盖含自定义渠道在内的全渠道，R173/L27），这里是第二道兜底——只处理 Repair 跳过的
+	// 空 id 边角形态。所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是
+	// 「让请求通过」的安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息
+	// 都返 400，必须先行剔除；插在结果中间的非 tool 消息（Codex image_resize_notice）
+	// 同样判配对断裂，先 repack 挪后，再 cleanup 删孤儿，两侧同口径。
 	if msgs, ok := obj["messages"].([]any); ok {
 		msgs, _ = repackToolResultBlocks(msgs)
 		msgs, _ = cleanupOrphanToolCalls(msgs)

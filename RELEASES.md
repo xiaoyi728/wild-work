@@ -2070,3 +2070,32 @@ Cline 上游免费池的 ID 自带命名空间（`cline-free/*`），此前对�
 
 - 积分流水月末保留期 cutoff 修正**本地早已修复**（`18bc2dc`，同样锚到每月 1 号），本次不重复改。
 - `sanitize.toml` 只追加、不覆盖、不删除内置规则；改动后需重启。内置规则始终保留。
+
+---
+
+# wild-work v2.12.2
+
+摘取上游 `v2.14.1` 的两条修复（**不整体对齐**）。评估链路：v2.13.0 → v2.13.1 → v2.14.0 → v2.14.1；前三版对本仓在用渠道零改动（v2.13.0 是 ModelScope/ChatGPT Web 两个新渠道 + 面板列表视图，v2.13.1 只修 ChatGPT 的 `NO_PROXY`，v2.14.0 只修 ZCode 4.0.0 版本锁），故不引入 `tls-client`/`fhttp` 新依赖与整树融合成本。
+
+## 🔧 后端修复
+
+1. **悬空 tool_call 自动修补（R173，默认开启）** —— 上游断流会在客户端历史里留下「assistant 声明了 `tool_calls` 但没有对应 `tool` 结果」的残缺记录，此后**每一轮**请求都被上游整体拒收（workbuddy `11148 tool_call_sequence_broken`），整个会话报废且**换模型无效**（坏的是历史不是模型）。网关现于转发前修补三种形态：
+   - **悬空调用** → 补一条如实标注「上游中断，结果缺失」的合成结果；
+   - **孤儿结果** → 删除（含重复结果、结果先于声明）；
+   - **隔断/乱序** → 按声明顺序重排到紧跟 assistant 的位置。
+
+   判据收敛为唯一真源 `internal/upstream.RepairToolPairing`（FIFO 顺序感知配对——同一 id 被两条 assistant 重复声明时，集合口径会漏、只有 FIFO 能发现第二处仍悬空）；`internal/server` 在转发前调用 ⇒ 覆盖**全部**渠道（含完全不走 `PrepareBody` 的自定义渠道）。渠道侧既有的 `repack`/`cleanup` 降为「id 为空」的兜底。开关 `repair_tool_pairing`（默认开、面板可关、保存即热生效、env `WILDWORK_REPAIR_TOOL_PAIRING`）。
+   **代价如实写在面板说明里**：修补一旦触发就重排消息，上游 prompt cache 前缀失效一次；断流最多损失一步（重试即续）；配对完整时零改动零开销。
+
+2. **QoderCN 积分包到期刷新** —— 网页端到期结果原先缓存 5 分钟，现改为**每次刷新重读积分包、只复用网页 cookie**，并跳过 `total_quota` 汇总副本避免重复累加；逐包余额展开为「积分包 N」条目（各带自己的 `expire_at`），业务聚合与逐包之和的差额保留为「（其他）」无到期残差。选号「最早到期优先」因此拿到实时值（此前 `earliest_expire` 常为空 ⇒ qoder-cn 选号恒垫底）。
+
+## 🎨 面板
+
+- 设置里新增「悬空工具调用修补」开关（缺省按开启渲染，与后端默认值一致），保存走独立端点 `POST /api/config/repair_tool_pairing`，仅在值与 `state` 不同时提交。
+
+## ✅ 验证
+
+- 新增回归 26 例：`internal/upstream/tool_pair_repair_test.go`（15 例，FIFO 配对/重复声明/幂等/预筛护栏）、`internal/server/tool_pairing_handler_test.go`（5 例真实 handler 路径，含开关开·关·热更新三轮）、`internal/config/repair_tool_pairing_test.go`（4 例：默认开/老配置回落/显式关闭必须落盘/env 覆盖）、`internal/app/repair_tool_pairing_test.go`（2 例：落盘 + 推 syncer + State 回显）。
+- `web_field_contract_test.go` 把 `repair_tool_pairing` 加进面板读取字段表（Go 侧漏发 ⇒ 开关恒显示「开」的静默错）。
+- `go build ./...` / `go vet ./...` / `go test ./... -count=1`（55 包）全绿；`npm --prefix cmd/wild-work/webui run build` + `npm run check`（13 场景）通过。
+- **实盘**：造一条悬空 tool_call 历史打 `/v1/chat/completions`，日志 `tool pairing repaired platform=workbuddy model=… dangling=1 orphan=0 moved=1` 且上游正常出流；`POST /api/account/resource_detail` 回 qodercn 逐包明细（各带 `expire_at`）。

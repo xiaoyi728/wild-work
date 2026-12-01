@@ -219,7 +219,7 @@ try {
     React.createElement(Settings, {
       state: STATE, onClose: noop, onSaved: noop, onToast: noop, onEnsureSession: async () => true,
       setAuthSession: noop, onLogout: noop, onShowLogin: noop, onSaveTimes: async () => {},
-    })), ['chkPet', 'chkLoopGuard', 'btnSettingsSave', 'btnSettingsCancel', 'adminPassInput', 'keyInput', 'selHost', 'btnAddTime',
+    })), ['chkPet', 'chkLoopGuard', 'chkRepairToolPairing', 'btnSettingsSave', 'btnSettingsCancel', 'adminPassInput', 'keyInput', 'selHost', 'btnAddTime',
       // v2.7.3 新增：思考强度（R63）与自定义渠道（R66）两区的**交互控件**必须真渲染出来。
       // （effList / customChList 是容器 div，不属可交互控件，故不列在这里；它们由场景 8 断言。）
       'effGlobalInput', 'effModelInput', 'effEffortInput', 'btnEffAdd', 'btnEffSave',

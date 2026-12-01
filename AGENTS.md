@@ -1739,3 +1739,56 @@ git tag vX.Y.Z && git push origin vX.Y.Z
   13 场景通过。
 - **未做/待办**：`dist/wild-work-linux` 未重建、生产未重启（运行中会 ETXTBSY；重启需
   所有者点头）。重启后 `/api/auth/state` 应回 `version=2.12.1`。
+
+### L27 2026-12-01 摘取上游 v2.14.1 的两条（悬空 tool_call 修补 + qodercn 到期刷新）
+
+- **范围（所有者「2.14.1 里有两条值得单独摘，修复完成后才重启服务」）**：评估
+  v2.13.0 → v2.14.1 后只摘两条命中在用渠道的修复。**不引入** zcode（v2.14.0 的
+  4.0.0 版本锁）、ChatGPT Web（v2.13.0/v2.13.1 的 NO_PROXY）、ModelScope 双区
+  等新渠道；**不整体对齐**，因为 v2.13.0 的收益对本仓为 0（在用五渠道在该版无一行
+  改动），代价却是 tls-client/fhttp 新依赖 + 与本地 React 面板重新融合。
+- **悬空 tool_call 自动修补（上游 2cafb4fd + 292426a4 / R173）**：上游断流会在客户端
+  历史里留下「assistant 声明了 tool_calls 但没有对应 tool 结果」的残缺记录，此后
+  **每一轮**请求都被上游整体拒收（workbuddy `11148 tool_call_sequence_broken`），
+  会话报废且**换模型无效**（坏的是历史不是模型）。`internal/upstream/tool_pairing.go`
+  新增 `RepairToolPairing`（FIFO 顺序感知配对：悬空补合成结果 / 孤儿结果删除 /
+  隔断乱序按声明顺序重排）与 `QuickToolPairing` 预筛；`internal/server/handler.go`
+  在 `chatCompletions` 转发前调用 ⇒ **覆盖全部渠道**（含完全不走 `PrepareBody` 的自定义
+  渠道）。渠道侧既有 `repackToolResultBlocks`/`cleanupOrphanToolCalls` 降为「id 为空」的
+  兜底并注释分工。开关 `repair_tool_pairing`（**默认开**、面板「悬空工具调用修补」、
+  `POST /api/config/repair_tool_pairing` 热生效、env `WILDWORK_REPAIR_TOOL_PAIRING`）；
+  main.go 注入 `SetRepairToolPairingSyncer` 推给内层 handler（漏推 = 面板显示已关但仍修补）。
+  **代价已写进面板说明**：修补触发即重排消息，上游 prompt cache 前缀失效一次；断流
+  最多损失一步（重试即续）。
+- **qodercn 积分包到期刷新（上游 fdf18469）**：`web_expiry.go` 原先缓存 5 分钟的到期
+  结果（`webExpiryTTL`），现改为**每次刷新重读积分包、只复用网页 cookie**，并跳过
+  `total_quota` 汇总副本避免重复累加；`client.go` 把逐包余额展开成 `积分包 N` 条目
+  （带各自 `expire_at`），业务聚合与逐包之和的差额保留为「（其他）」无到期残差。
+  **本仓不命中原 PR 的一半**：本地旧实现根本没解析 `total_quota`，故「重复累加」不成立。
+- **版本号**：`internal/app/app.go` 的 `Version` `2.12.1` → **`2.12.2`**（本仓自用版本）。
+- **回归**：新增 `internal/upstream/tool_pair_repair_test.go`（15 例）、
+  `internal/server/tool_pairing_handler_test.go`（5 例真实 handler 路径，含开关开/关/热更新）、
+  `internal/config/repair_tool_pairing_test.go`（4 例：默认开 / 老配置回落 / 显式关闭必须落盘 /
+  env 覆盖）、`internal/app/repair_tool_pairing_test.go`（2 例：落盘+推 syncer+State 回显）、
+  qodercn `web_expiry_test.go`（上游改写）；`web_field_contract_test.go` 把
+  `repair_tool_pairing` 加进面板读取字段表（Go 漏发 ⇒ 开关恒显示「开」的静默错）。
+- **验证（实测）**：`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全绿
+  （55 包）；`npm --prefix cmd/wild-work/webui run build` + `npm run check` 13 场景通过
+  （render-check 新增 `chkRepairToolPairing` 断言）。
+- **生产重启（2026-12-01 13:31，所有者先点头）**：备份 `/home/incam/Software/_pre-restart-20261201-1322`
+  （config.json + auths/ + data/ledger + data/state-*.json + 旧二进制）→
+  `systemctl --user stop wild-work` → `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath
+  -o dist/wild-work-linux ./cmd/wild-work` → `systemctl --user start wild-work`。
+  新进程 **PID 1670032**，`/api/auth/state` 回 **`version=2.12.2`**、Web UI HTTP 200、
+  `/api/state` 回 `repair_tool_pairing=true`；启动日志 15 渠道装载与重启前一致
+  （workbuddy=3 traework=3 qodercn=3 raccoon=1 lingxi=1 oczen=1 匿名），
+  `panic|fatal error|level=error` 命中 **0**。
+- **实盘验证两条修复**：① 造一条悬空 tool_call 历史打 `/v1/chat/completions`，日志出现
+  `tool pairing repaired platform=workbuddy model=workbuddy/hy4flash-free dangling=1 orphan=0 moved=1`
+  且上游正常出流（修补前该形态必被 11148 整体拒收）；② `POST /api/account/resource_detail`
+  回 qodercn 逐包明细（`积分包 1..N` 各带 `expire_at`），`state-qodercn.json` 的
+  `earliest_expire` 三号齐全（此前该字段为空 ⇒ 选号恒垫底）。
+- **未做/待办**：① qodercn 签到「无积分领取活动资格」文案与 `retryable=true` 自相矛盾
+  （`internal/qodercn/checkin.go:250`，今日 750 行日志噪音，每 8 分钟重试到收盘）——
+  本次不动，属独立议题；② 上游 v2.13.0 的 Loomy 瞬时重试 / 千问办公动态模型 / 签到按日
+  去重仍未摘（本仓 loomy/qwenwork 无账号，签到去重会吞掉本仓 09:00/09:20/21:00 后两段）。

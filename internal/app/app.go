@@ -61,7 +61,9 @@ import (
 // 豆包（doubao）与 WPS 灵犀（lingxi）两个内建渠道（移植上游 v2.12.0 对应包）。
 // 2026-11-23：摘取 v2.13.0 的三条通用修复（请求级 4xx 日志、刷新失败标 stale、
 // 关闭期间费率刷新守卫），版本号 2.12.0 → 2.12.1；不整体对齐 v2.13.0。
-const Version = "2.12.1"
+// 2026-12-01：摘取 v2.14.1 的两条（悬空 tool_call 自动修补 R173、qodercn 积分包
+// 到期刷新 fdf18469），版本号 2.12.1 → 2.12.2；不引入 zcode/ChatGPT/ModelScope。
+const Version = "2.12.2"
 
 const (
 	loginTimeout   = 5 * time.Minute
@@ -178,6 +180,10 @@ type App struct {
 	// efSyncer 面板保存思考强度映射后推给 server.Handler（热更新注入表）。
 	// 由 main.go 注入；nil 时仅写配置不热更。
 	efSyncer func(efforts map[string]string)
+
+	// repairSyncer 面板保存「悬空 tool_call 修补」开关后推给 server.Handler（热生效）。
+	// 由 main.go 注入；nil 时仅写配置不热更（重启后由 Config 初始值生效）。
+	repairSyncer func(on bool)
 
 	// customSyncer 面板保存自定义渠道后热更新（R66）。
 	// 由 main.go 注入；nil 时仅写配置不热更。
@@ -2466,6 +2472,29 @@ func (a *App) SetBodyLog(on bool) error {
 	return nil
 }
 
+// SetRepairToolPairing 开关「悬空 tool_call 自动修补」（R173/L27）：保存配置并热生效。
+//
+// 生效机制：开关值存在 server.Handler 的可热更新字段里（Handler.SetRepairToolPairing），
+// 每个请求读一次，不需重启——与思考链防癫同款热切换口径。
+func (a *App) SetRepairToolPairing(on bool) error {
+	a.mu.Lock()
+	a.cfg.RepairToolPairing = on
+	err := config.Save(a.cfg, a.cfgPath)
+	syncer := a.repairSyncer
+	a.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if syncer != nil {
+		syncer(on)
+	}
+	log.Printf("悬空 tool_call 修补已%s", map[bool]string{true: "开启", false: "关闭"}[on])
+	return nil
+}
+
+// SetRepairToolPairingSyncer 注入修补开关的热更新回调（由 main.go 注入：推给 server.Handler）。
+func (a *App) SetRepairToolPairingSyncer(fn func(on bool)) { a.repairSyncer = fn }
+
 // SetListen 修改 API 监听主机 + 端口：保存配置并热切换监听。
 func (a *App) SetListen(host string, port int) error {
 	if port <= 0 || port > 65535 {
@@ -3269,6 +3298,9 @@ type State struct {
 	// BodyLog 请求体摘要诊断是否开启（只读，保存走 POST /api/config/body_log）。
 	BodyLog bool `json:"body_log"`
 
+	// RepairToolPairing 悬空 tool_call 修补是否开启（只读，保存走 POST /api/config/repair_tool_pairing）。
+	RepairToolPairing bool `json:"repair_tool_pairing"`
+
 	// ModelFallback 模型降级链（保存走 POST /api/config/model_fallback）。
 	ModelFallback []config.ModelFallbackRule `json:"model_fallback"`
 
@@ -3311,6 +3343,8 @@ func (a *App) GetState() State {
 		LoopGuard:      a.cfg.Features.LoopGuard,
 		BodyLog:        a.cfg.BodyLog,
 	}
+	// 悬空 tool_call 修补开关回显（L27/R173）：面板据此渲染开关，漏发会恒显示「开」。
+	st.RepairToolPairing = a.cfg.RepairToolPairing
 	st.ModelFallback = a.cfg.ModelFallback
 	st.ReasoningEfforts = a.cfg.ReasoningEfforts
 	if st.ReasoningEfforts == nil {
@@ -3793,6 +3827,17 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		if err := a.SetLoopGuard(req.On); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/config/repair_tool_pairing", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			On bool `json:"on"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := a.SetRepairToolPairing(req.On); err != nil {
 			apiError(w, http.StatusBadRequest, err.Error())
 			return
 		}

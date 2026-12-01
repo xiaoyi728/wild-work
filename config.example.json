@@ -43,5 +43,6 @@
   "body_log": false,
   "features": {
     "loop_guard": true
-  }
+  },
+  "repair_tool_pairing": true
 }

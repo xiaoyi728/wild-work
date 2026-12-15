@@ -206,7 +206,7 @@ function CreditTip({ data, uid, anchorRect, onClose }) {
   );
 }
 
-function Card({ a, state, knownUids, onRename, onCheckin, onRefresh, onToggleDisable, onRemove, onDetail, onDetailLeave, onRelogin }) {
+function Card({ a, state, knownUids, onRename, onCheckin, onRefresh, onToggleDisable, onRemove, onDetail, onDetailLeave, onRelogin, onRaccoonOnboarding }) {
   const group = chClass(a.group);
   const groupName = chLabel(a.group);
   const fixedAccount = NO_CREDITS.has(a.group);
@@ -296,7 +296,15 @@ function Card({ a, state, knownUids, onRename, onCheckin, onRefresh, onToggleDis
              onMouseLeave={noCredits ? undefined : onDetailLeave}>
           {<Credits a={a} shownRef={shownRef} />}
         </div>
-        <div className="acct-checkin">{tag}</div>
+        <div className="acct-checkin">
+          {tag}
+          {a.group === 'raccoon' && onRaccoonOnboarding ? (
+            <button className="checkin-toggle" id={`btnRaccoonOnboarding_${a.uid}`}
+                    translate="no"
+                    title="查看/领取新手任务（首次电脑端与手机端登录奖励，各 3000 分）"
+                    onClick={() => onRaccoonOnboarding(a.uid)}>新手任务</button>
+          ) : null}
+        </div>
       </div>
     </div>
   );
@@ -484,7 +492,8 @@ export default function Accounts({ state, actions, knownUids, active }) {
                 onRename={actions.openRename} onCheckin={actions.checkin} onRefresh={actions.refreshOne}
                 onToggleDisable={actions.toggleDisable} onRemove={actions.removeAcct}
                 onDetail={show} onDetailLeave={hide}
-                onRelogin={actions.relogin} />
+                onRelogin={actions.relogin}
+                onRaccoonOnboarding={actions.openRaccoonOnboarding} />
         ))}
       </div>
       {/* 提示语只在该账号列表真的加载过之后才出现：vanilla 未登录时 renderAccounts

@@ -176,6 +176,18 @@ type Config struct {
 		MaxTokensCap int `json:"max_tokens_cap"`
 	} `json:"compat"`
 
+	// Login 登录流程的可调项（R181 小浣熊「接管本机浏览器」登录用）。
+	Login struct {
+		// ComateBrowserCDP 「用本机浏览器登录」的 CDP 调试地址，形如 http://127.0.0.1:9222。
+		// 留空 = 面板不显示该入口。为什么需要配置而不能自动探测：调试端口是**用户自己**
+		// 给浏览器开的（chrome --remote-debugging-port=9222），端口与是否开启都归用户决定；
+		// 自动扫描本机端口既不可靠也越权。配置好之后，用户在熟悉的浏览器里登录一次，
+		// wild-work 直接读到凭据，不必再复制粘贴。
+		// （本仓从上游 v2.15.2 引入；因本仓无 comate 渠道，字段名仍沿用上游
+		// login.comate_browser_cdp，当前唯一消费方是小浣熊 CDP 接管登录。）
+		ComateBrowserCDP string `json:"comate_browser_cdp,omitempty"`
+	} `json:"login"`
+
 	// BackupProxy 应用内**备用上游通道**（单一代理地址，http/https/socks5）。
 	// **不参与任何常规请求**：各渠道一律直连；仅当渠道自己判定「上游按地区拒绝」时，
 	// 才在同一次请求内经它重放一次（留空 = 无备用通道，失败原样透传）。决议 R57。

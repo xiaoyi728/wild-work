@@ -63,7 +63,7 @@ import (
 // 关闭期间费率刷新守卫），版本号 2.12.0 → 2.12.1；不整体对齐 v2.13.0。
 // 2026-12-01：摘取 v2.14.1 的两条（悬空 tool_call 自动修补 R173、qodercn 积分包
 // 到期刷新 fdf18469），版本号 2.12.1 → 2.12.2；不引入 zcode/ChatGPT/ModelScope。
-const Version = "2.12.2"
+const Version = "2.13.0"
 
 const (
 	loginTimeout   = 5 * time.Minute
@@ -159,6 +159,11 @@ type App struct {
 	// 并轮询扫码状态，与部署环境无关）。
 	muDoubaoLogin sync.Mutex
 	doubaoLogin   *logindoubao.QRSession
+
+	// raccoonBrowser 小浣熊「接管本机浏览器」登录会话（见 StartRaccoonBrowserLogin；
+	// 与网页版拉起浏览器的 login_raccoon 包级会话互斥，同一时刻只允许一条）。
+	muRaccoonBrowser sync.Mutex
+	raccoonBrowser   *loginraccoon.WebSession
 
 	// auth 管理面板会话（cookie）；详见 session.go
 	auth *authState
@@ -1026,7 +1031,22 @@ func (a *App) pollLogin(ctx context.Context) {
 // access_token 约 1h，靠 refresh_token 续期；签到走 setting_info 触发每日积分落账
 // （见 internal/raccoon/checkin.go），故登录后立即签到一次，让当日积分马上落账。
 func (a *App) completeRaccoonLogin(r loginraccoon.Result) {
-	uid := strings.TrimSpace(jwtClaim(r.AccessToken, "name"))
+	uid, ok := a.persistRaccoonLogin(r)
+	if !ok {
+		return
+	}
+	a.finishLogin()
+	_ = uid
+}
+
+// persistRaccoonLogin 小浣熊凭据落盘主体（completeRaccoonLogin / 授权链接粘贴路径 /
+// 接管浏览器路径共用的唯一实现——三条登录路径拿到同一形态的凭据，落盘/重载/补签零差异）。
+// 返回 (uid, 是否落盘成功)。调用方决定是否 finishLogin（通用流程要，浏览器自己的
+// 状态接口路径不要）。
+func (a *App) persistRaccoonLogin(r loginraccoon.Result) (string, bool) {
+	// uid 提取统一走 raccoon.JWTUID：旧版 JWT 取 name，新版（2026-10-15 上游迁站后）
+	// 标准 OIDC 无 name claim，回落 sub。与客户会话自愈、导入路径同源，避免多处各自漂移。
+	uid := raccoon.JWTUID(r.AccessToken)
 	if uid == "" {
 		uid = "default"
 	}
@@ -1052,15 +1072,140 @@ func (a *App) completeRaccoonLogin(r loginraccoon.Result) {
 	fp, err := a.writeAuthFile("raccoon", uid, doc)
 	if err != nil {
 		log.Printf("raccoon 登录保存凭证失败 uid=%s err=%v", uid, err)
-		return
+		return "", false
 	}
 	log.Printf("raccoon 登录凭证已保存 uid=%s file=%s", uid, filepath.Base(fp))
 	a.reloadAccounts()
-	a.finishLogin()
 	a.afterAccountAdded(provider.Raccoon)
-	// 首次签到（对齐 workbuddy/traework）：setting_info 触发当日每日积分落账，
+	// 首次签到（与网页登录路径同源）：setting_info 触发当日每日积分落账，
 	// 不签到的话新账号要等下一个签到时刻才会把当天该给的 300 分记上。
 	a.safeGo(func() { a.firstCheckinRaccoon(uid) })
+	return uid, true
+}
+
+// NewRaccoonAuthorizeLink 生成小浣熊「授权链接登录」的链接与 state（一次性）。
+func (a *App) NewRaccoonAuthorizeLink() (string, string) {
+	return loginraccoon.NewAuthorizeLink()
+}
+
+// SubmitRaccoonCallback 粘贴回调地址完成授权链接登录：state 校验 + code 兑换 + 落盘。
+// 返回 (uid, error)。成功后前端刷新账号列表即可看到新号。
+func (a *App) SubmitRaccoonCallback(rawCallback string) (string, error) {
+	r, err := loginraccoon.ExchangeCallback(rawCallback)
+	if err != nil {
+		return "", err
+	}
+	uid, ok := a.persistRaccoonLogin(r)
+	if !ok {
+		return "", errors.New("凭据落盘失败，详见服务端日志")
+	}
+	return uid, nil
+}
+
+// RaccoonOnboardingStatus 小浣熊新手任务面板快照（只读本地台账，零上游；按 uid 分桶）。
+func (a *App) RaccoonOnboardingStatus(uid string) raccoon.OnboardingStatus {
+	return raccoon.OnboardingStatusOf(a.stateDir(), uid)
+}
+
+// ClaimRaccoonOnboarding 领取一条新手任务（幂等；granted=false 也算已落定）。
+func (a *App) ClaimRaccoonOnboarding(uid, taskKey string) (map[string]any, error) {
+	rt := a.runtime(provider.Raccoon)
+	if rt == nil || rt.Pool == nil {
+		return nil, errors.New("小浣熊渠道未就绪")
+	}
+	acct := rt.Pool.AuthByUID(uid)
+	if acct == nil {
+		return nil, fmt.Errorf("未找到小浣熊账号 %s", uid)
+	}
+	granted, points, row, err := raccoon.New().ClaimOnboardingTask(acct, taskKey, a.stateDir())
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"granted": granted,
+		"points":  points,
+		"task":    row,
+	}, nil
+}
+
+// StartRaccoonBrowserLogin 小浣熊「接管本机浏览器」登录：经 CDP 连上
+// login.comate_browser_cdp 指向的浏览器（用户日常浏览器，可在另一台机器上），
+// 开一个小浣熊登录页标签，用户登录后自动捕获 xhx_token 并落盘。
+// 适用场景：网关跑在无桌面环境（WSL/NAS/docker）而浏览器在用户日常机器上。
+// 与 login_raccoon.Start（拉起网关机本地浏览器）共用包级会话判据，两者互斥。
+func (a *App) StartRaccoonBrowserLogin() error {
+	ep := strings.TrimSpace(a.cfg.Login.ComateBrowserCDP)
+	if ep == "" {
+		return errors.New("未启用「用本机浏览器登录」：请在 config.json 的 login.comate_browser_cdp 填写浏览器调试地址（如 http://127.0.0.1:9222）")
+	}
+	a.muRaccoonBrowser.Lock()
+	defer a.muRaccoonBrowser.Unlock()
+	if a.raccoonBrowser != nil {
+		if st, _ := a.raccoonBrowser.Status(); st == "pending" {
+			return errors.New("已有小浣熊浏览器登录进行中，请先完成登录或取消")
+		}
+	}
+	sess, err := loginraccoon.StartBrowserLogin(ep, func(r loginraccoon.Result) {
+		// 与 completeRaccoonLogin 同一落盘通道（校验+写文件+重载+补签），
+		// 但不经 finishLogin（那条链属于 /api/login/start 的轮询编排，浏览器路径
+		// 由自己的状态接口回传结果）。
+		if _, ok := a.persistRaccoonLogin(r); ok {
+			log.Printf("raccoon 浏览器登录完成")
+		}
+	})
+	if err != nil {
+		return err
+	}
+	// 完成后清引用，让下一次登录能立刻重入。
+	go func() {
+		for {
+			time.Sleep(2 * time.Second)
+			st, _ := sess.Status()
+			if st != "pending" {
+				a.muRaccoonBrowser.Lock()
+				if a.raccoonBrowser == sess {
+					a.raccoonBrowser = nil
+				}
+				a.muRaccoonBrowser.Unlock()
+				return
+			}
+		}
+	}()
+	a.raccoonBrowser = sess
+	return nil
+}
+
+// GetRaccoonBrowserLoginStatus 查询小浣熊浏览器登录状态（前端轮询）。
+func (a *App) GetRaccoonBrowserLoginStatus() map[string]any {
+	a.muRaccoonBrowser.Lock()
+	sess := a.raccoonBrowser
+	a.muRaccoonBrowser.Unlock()
+	if sess == nil {
+		return map[string]any{"state": "idle"}
+	}
+	st, serr := sess.Status()
+	out := map[string]any{"state": st}
+	if serr != nil {
+		out["error"] = serr.Error()
+	}
+	if r, ok := sess.Result(); ok {
+		uid := raccoon.JWTUID(r.AccessToken)
+		out["uid"] = uid
+		out["nickname"] = uid
+	}
+	return out
+}
+
+// CancelRaccoonBrowserLogin 取消小浣熊浏览器登录（attached 模式不关用户的浏览器）。
+func (a *App) CancelRaccoonBrowserLogin() error {
+	a.muRaccoonBrowser.Lock()
+	sess := a.raccoonBrowser
+	a.muRaccoonBrowser.Unlock()
+	if sess == nil {
+		return errors.New("没有进行中的小浣熊浏览器登录")
+	}
+	sess.Cancel()
+	return nil
 }
 
 // firstCheckinRaccoon 新账号首次签到 + 积分兜底（幂等：已领过时上游返回空 popups）。
@@ -3693,6 +3838,62 @@ func (a *App) HandleAPI(mux *http.ServeMux) {
 	})
 	// 手工粘贴 Cookie 兜底：扫码不可用（如面板打不开图片）时，用户可从浏览器
 	// DevTools 复制完整 Cookie 粘进来。校验与扫码共用 SubmitDoubaoCookie。
+	// 小浣熊「授权链接 + 粘贴回调」登录（A2A 同协议；登录发生在用户自选的
+	// 浏览器实例，多账号互不挤登录态；无需调试端口/官方客户端）。
+	mux.HandleFunc("POST /api/login/raccoon_link", func(w http.ResponseWriter, r *http.Request) {
+		url, state := a.NewRaccoonAuthorizeLink()
+		writeJSON(w, http.StatusOK, map[string]any{"url": url, "state": state})
+	})
+	mux.HandleFunc("POST /api/login/raccoon_callback", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Callback string `json:"callback"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		uid, err := a.SubmitRaccoonCallback(req.Callback)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
+	})
+	// 小浣熊「接管本机浏览器」登录（CDP 调试端口由使用者在 config.json
+	// login.comate_browser_cdp 填写；适用于网关无桌面、用户浏览器在另一台机器的场景）。
+	mux.HandleFunc("POST /api/login/raccoon_browser", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.StartRaccoonBrowserLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, a.GetRaccoonBrowserLoginStatus())
+	})
+	mux.HandleFunc("GET /api/login/raccoon_browser_status", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.GetRaccoonBrowserLoginStatus())
+	})
+	mux.HandleFunc("POST /api/login/raccoon_browser_cancel", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.CancelRaccoonBrowserLogin(); err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	// 小浣熊新手任务（首次电脑端/手机端登录奖励，各 3000 分）。
+	mux.HandleFunc("GET /api/raccoon/onboarding", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, a.RaccoonOnboardingStatus(r.URL.Query().Get("uid")))
+	})
+	mux.HandleFunc("POST /api/raccoon/onboarding_claim", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			UID     string `json:"uid"`
+			TaskKey string `json:"task_key"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		out, err := a.ClaimRaccoonOnboarding(req.UID, req.TaskKey)
+		if err != nil {
+			apiError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
+	})
+
 	mux.HandleFunc("POST /api/login/doubao_cookie", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Cookie string `json:"cookie"`

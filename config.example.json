@@ -44,5 +44,8 @@
   "features": {
     "loop_guard": true
   },
-  "repair_tool_pairing": true
+  "repair_tool_pairing": true,
+  "login": {
+    "comate_browser_cdp": ""
+  }
 }

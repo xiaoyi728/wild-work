@@ -23,6 +23,8 @@ export default function LoginFlow({ flow, actions }) {
     cline, // null | {key, err, busy} 粘贴官方 API Key
     doubao, // null | {state, qr, status, err, manualOpen, cookie, busy} 扫码/粘贴 Cookie
     lingxi, // null | {sid, err, busy} 粘贴 wps_sid
+    raccoon, // null | {link, callback, err, busy, browser, browserBusy} 授权链接 / CDP 接管
+    raccoonOnboarding, // null | {uid, status, err, busy, loading} 新手任务
   } = flow;
 
   const ch = confirm && confirm.channel;
@@ -181,6 +183,8 @@ export default function LoginFlow({ flow, actions }) {
       {cline ? <ClineModal cline={cline} /> : null}
       {doubao ? <DoubaoModal doubao={doubao} actions={actions} /> : null}
       {lingxi ? <LingxiModal lingxi={lingxi} actions={actions} /> : null}
+      {raccoon ? <RaccoonModal raccoon={raccoon} actions={actions} /> : null}
+      {raccoonOnboarding ? <RaccoonOnboardingModal ob={raccoonOnboarding} actions={actions} /> : null}
     </>
   );
 }
@@ -424,6 +428,164 @@ function LingxiModal({ lingxi, actions }) {
         </div>
         <div className="modal-actions">
           <button className="btn" id="btnLingxiCancel" onClick={actions.closeLingxi}>取消</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
+// 小浣熊：三种添加方式（旧「网页版登录 + 导入」升级为授权链接 / CDP 接管 / 导入）。
+// 关键点（R181，上游 v2.15.2 PR #245）：
+//   · 授权链接登录**不依赖网关机有浏览器**：链接粘到任意浏览器实例打开登录，
+//     把 office-raccoon:// 回调地址（或浏览器 Cookie 里的 xhx_token）粘回来提交；
+//   · 每个浏览器实例只保留一个小浣熊登录态，换新实例登录新账号不会挤掉已登录的号；
+//   · CDP 接管登录需要 config.json 的 login.comate_browser_cdp 配了调试地址，
+//     接管的是用户**已在跑**的浏览器，结束时只解引用、不关闭它；
+//   · 「从客户端导入」保留为兜底。
+function RaccoonModal({ raccoon, actions }) {
+  const cbRef = useRef(null);
+  const pending = raccoon.browser && raccoon.browser.state === 'pending';
+  useEffect(() => { if (raccoon.link && cbRef.current) cbRef.current.focus(); }, [raccoon.link]);
+  return (
+    <div className="overlay" id="raccoonOverlay"
+         onClick={(e) => { if (e.target.id === 'raccoonOverlay') actions.closeRaccoon(); }}>
+      <div className="modal modal-wide">
+        <div className="modal-title">添加 小浣熊 账号</div>
+        <div className="modal-body settings-body">
+
+          <div className="cfg-section" id="raccoonLink">
+            <div className="cfg-heading">方式一：授权链接登录（推荐）</div>
+            <ol className="glm-steps">
+              <li>点下方「生成授权链接」，得到一条<b>一次性授权页 URL</b>。</li>
+              <li>把 URL 复制到<b>任意浏览器实例</b>（新开窗口 / 无痕窗 / 独立 profile 均可）打开并登录。</li>
+              <li>登录成功后页面会跳转 <code>office-raccoon://auth/callback?code=…</code>，
+                  把<span style={{ fontWeight: 600 }}>整条回调地址</span>复制回下面提交；
+                  若被官方客户端拦走，就贴浏览器 Cookie 里的 <code>xhx_token</code> 值即可。</li>
+            </ol>
+            <button className="btn small primary" id="btnRaccoonNewLink"
+                    disabled={raccoon.busy} onClick={raccoon.newLink}>
+              {raccoon.link ? '重新生成链接（旧链接作废）' : '生成授权链接'}
+            </button>
+            {raccoon.link ? (
+              <div id="raccoonLinkBox" style={{ marginTop: 10 }}>
+                <input className="input grow" id="raccoonLinkInput" readOnly spellCheck="false"
+                       style={{ width: '100%' }} value={raccoon.link.url}
+                       onClick={(e) => e.target.select()} />
+                <div className="hint" style={{ marginTop: 6 }}>
+                  复制上面这条链接到浏览器打开并登录
+                  <button className="btn small" id="btnRaccoonCopyLink" style={{ marginLeft: 8 }}
+                          onClick={() => actions.copyUrl(raccoon.link.url)}>复制链接</button>
+                </div>
+              </div>
+            ) : null}
+            <div style={{ marginTop: 10 }}>
+              <textarea className="input grow" id="raccoonCallbackInput" rows={2} ref={cbRef}
+                        spellCheck="false" autoComplete="off"
+                        style={{ width: '100%', fontFamily: 'ui-monospace,monospace' }}
+                        placeholder="粘贴登录后跳转的 office-raccoon://auth/callback?... 整条地址，或 xhx_token 值"
+                        value={raccoon.callback}
+                        onChange={(e) => raccoon.setCallback(e.target.value)} />
+              <div className="hint" style={{ marginTop: 6 }}>
+                <button className="btn small primary" id="btnRaccoonSubmit"
+                        disabled={raccoon.busy} onClick={raccoon.submitCallback}>
+                  {raccoon.busy ? '验证中…' : '提交回调并添加'}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="cfg-section" id="raccoonBrowser">
+            <div className="cfg-heading">方式二：接管本机浏览器登录（需配置 CDP 调试地址）</div>
+            <div className="hint" style={{ marginBottom: 6 }}>
+              在 <code>config.json</code> 的 <code>login.comate_browser_cdp</code> 填上浏览器调试地址
+              （如 <code>http://127.0.0.1:9222</code>，浏览器需以 <code>--remote-debugging-port=9222</code> 启动），
+              本工具会接管你<b>正在运行的浏览器</b>开一个小浣熊登录页标签，登录完成后自动捕获凭据。
+              结束时只断开连接，<b>不会关闭你的浏览器</b>。适用于网关无桌面、浏览器在另一台机器的场景。
+            </div>
+            {pending ? (
+              <div className="hint" id="raccoonBrowserStatus">
+                等待你在浏览器中完成登录…（{raccoon.browser.state}）
+                <button className="btn small" id="btnRaccoonBrowserCancel" style={{ marginLeft: 8 }}
+                        onClick={raccoon.cancelBrowser}>取消</button>
+              </div>
+            ) : (
+              <button className="btn small" id="btnRaccoonBrowser"
+                      disabled={raccoon.browserBusy} onClick={raccoon.startBrowser}>
+                {raccoon.browserBusy ? '启动中…' : '接管本机浏览器登录'}
+              </button>
+            )}
+          </div>
+
+          <div className="cfg-section">
+            <div className="cfg-heading">方式三：从客户端导入</div>
+            <div className="hint" style={{ marginBottom: 6 }}>
+              凭据来自本机已登录的小浣熊官方客户端（internal/app/import_local.go）。
+            </div>
+            <button className="btn small" id="btnRaccoonImport" onClick={actions.importRaccoon}>
+              从客户端导入
+            </button>
+          </div>
+
+          <div className="glm-warn">
+            <div className="glm-warn-title">⚠️ 多账号必读</div>
+            每个浏览器实例只保留一个小浣熊登录态：<b>换新实例登录新账号</b>，不会挤掉已登录账号
+            （同一实例里登第二个号才会互踢）。上游刷新会轮换 refresh_token，若与本工具共用同一份
+            凭据，可能出现一侧被挤下线——请用授权链接在独立浏览器实例里<b>单独登录</b>。
+          </div>
+
+          <div className="hint" id="raccoonErr" style={{ color: 'var(--danger)' }}>{raccoon.err}</div>
+        </div>
+        <div className="modal-actions">
+          <button className="btn" id="btnRaccoonClose" onClick={actions.closeRaccoon}>关闭</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 小浣熊新手任务：首次电脑端/手机端登录奖励（各 3000 分，以响应 popup.points 为准）。
+// 只读本地台账 + 幂等领取（granted=false 代表早已领过，也算已落定）。
+function RaccoonOnboardingModal({ ob, actions }) {
+  const tasks = (ob.status && ob.status.tasks) || [];
+  return (
+    <div className="overlay" id="raccoonOnboardingOverlay"
+         onClick={(e) => { if (e.target.id === 'raccoonOnboardingOverlay') actions.closeRaccoonOnboarding(); }}>
+      <div className="modal modal-wide">
+        <div className="modal-title">小浣熊 · 新手任务</div>
+        <div className="modal-body settings-body">
+          <div className="hint" style={{ marginBottom: 8 }}>
+            首次电脑端 / 手机端登录奖励，各 3000 分（以实际发放为准）。
+            上游无查询接口，状态来自本地台账；点过即视为已领取（幂等，不重复加分）。
+          </div>
+          {ob.loading ? <div className="hint">正在读取…</div> : null}
+          {!ob.loading && tasks.length ? (
+            <table className="table">
+              <thead><tr><th>任务</th><th>奖励</th><th>状态</th><th></th></tr></thead>
+              <tbody>
+                {tasks.map((t) => (
+                  <tr key={t.key}>
+                    <td>{t.title}</td>
+                    <td>{t.points} 分</td>
+                    <td>{t.done ? '已领取' : '待领取'}</td>
+                    <td>
+                      {t.done ? null : (
+                        <button className="btn small primary" id={`btnClaim_${t.key}`}
+                                disabled={!!ob.busy} onClick={() => actions.claimRaccoonOnboarding(ob.uid, t.key)}>
+                          {ob.busy === t.key ? '领取中…' : '领取'}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : null}
+          {!ob.loading && !tasks.length && !ob.err ? <div className="hint">暂无任务</div> : null}
+          <div className="hint" id="raccoonOnboardingErr" style={{ color: 'var(--danger)' }}>{ob.err}</div>
+        </div>
+        <div className="modal-actions">
+          <button className="btn" id="btnRaccoonOnboardingClose" onClick={actions.closeRaccoonOnboarding}>关闭</button>
         </div>
       </div>
     </div>

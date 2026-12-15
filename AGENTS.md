@@ -56,9 +56,9 @@ Wild-Work 是 WorkBuddy（国内版+国际版）/TraeWork/Qoder 多渠道账号�
 | R27 | **清言登录走 CDP 自动捕获 Cookie，独立 profile，手工粘贴仅作兜底** | 凭据是浏览器 Cookie 里的 `chatglm_refresh_token`。**不读浏览器 Cookie 数据库**——实测 Edge 运行时对其持独占锁（20 进程），既不能读也不能复制，且值为 DPAPI+AES-GCM 加密。改为：`internal/cdp`（手写最小 WebSocket，零新依赖）拉起**独立 profile** 的 Edge/Chrome + 调试端口 → 用户正常登录 → CDP `Network.getAllCookies` 读回。独立 profile 天然隔离，**多账号逐个添加互不干扰**（无需手动开无痕）。手工粘贴路径保留为兜底。见 `internal/login_glm/auto.go` |
 | R28 | **自动登录的完成判据是「凭据验证通过」，不是「Cookie 出现」** | **实测发现**：清言对全新访客会自动下发 `chatglm_refresh_token`（423 字符），该 token 调 `user/refresh` 被拒（`访客账号不可用`）。若以「Cookie 出现」为完成判据，会抓到一个**永远不可用的访客账号**。故实现为：轮询 Cookie → 尝试验证 → 只有验证通过（非访客）才落盘收工；超时且只见到访客凭据时给出明确提示。见 `TestLiveGuestTokenBehavior`（实盘验证） |
 | R29 | **多账号轮换的真实语义：粘性路由 + 错误惩罚 + 同请求换号**（2026-10-08 修订，PR #82） | 轮换**不是**「积分低就切」：① **粘性路由**优先复用上次成功的账号，直到冷却/禁用或连续 50 次成功；积分只在**选新号**时作排序键（临期 → 总余额）。② **错误惩罚照旧**（冷却/禁用/计错），但自 PR #82 起**账号级错误改为同请求内自动换号**：`ErrKind.Rotatable()` 族（限流/欠费/登录态死/404/5xx/账号故障/ErrClient）在惩罚后 continue 换下一个候选（`MaxRotate` 默认 3 封顶）；内容类错误（content_blocked/prompt_too_long/passthrough）**仍透传不换号**——换号必然复现；候选全部耗尽时透传**最后一个上游原始响应**（保 6004 重置时间等细节）而非包装 503。只有**传输层错误**照旧不计 Rotatable、直接 continue 换号。**变更动机**：旧「错误下次生效」语义下，客户端重试又被粘性路由钉回同一池，本可避免的失败原样甩给客户端（2026-09-23 生产事故：13 个健康号在场却返回 429）。单账号渠道（`SingleAccount`）完全豁免不变。回归测试 `internal/server/glm_rotation_test.go`（旧断言已按新语义更名改写）、`rotate_on_account_error_test.go` |
-| R30 | **清言「伙伴/群聊」任务不自动化** | 接口已探明（`mainchat-api/claw_agent` 完整 CRUD，`claw` = 「伙伴」），但**决定不实现**：① 每天 500 积分（≈5 积分实际价值）vs. 风控风险不对称；② 这些任务的设计意图是引导**真人**使用产品，脚本刷属典型薅羊毛特征；③ 用户手动点两下成本极低。**故本渠道自动化边界 = 保活对话 + 积分读取，不碰创建伙伴/绑定 IM/群聊等写操作** |
+| R30 | ~~**清言「伙伴/群聊」任务不自动化**~~ **已废止（2026-12-07 上游 v2.15.2 owner 决议：逆向渠道风险由使用者自负）** | 接口已探明（`mainchat-api/claw_agent` 完整 CRUD，`claw` = 「伙伴」），但**决定不实现**：① 每天 500 积分（≈5 积分实际价值）vs. 风控风险不对称；② 这些任务的设计意图是引导**真人**使用产品，脚本刷属典型薅羊毛特征；③ 用户手动点两下成本极低。**故本渠道自动化边界 = 保活对话 + 积分读取，不碰创建伙伴/绑定 IM/群聊等写操作** |
 | R31 | **每日登录积分走 `member-api/member/daily_login_score`，已接入保活流程** | 初版探测的路径名**全错**（`login_bonus`/`daily` 均 404），真实端点是 **`daily_login_score`**（2026-09-26 从 Web 主包挖出）。主包里它是**页面加载时自动调用**的（`errorMessageShow:false`）⇒ 调用它 ≈ 打开一次网页，特征与网页端一致，**不是跨端伪装**。响应：`status=0` 领取成功；`status=10001 "今日已领取"` = **幂等非错误**。**故无论上游是「自动发放」还是「需主动调用」，调它都安全且有益**。⚠️ **实现陷阱**：`doJSON` 在 `env.Status != 0` 时抛 error，会把 `10001` 误报成「领取失败」→ 新增 `doJSONEnvelope`（只把 HTTP ≥400 与非法 JSON 转 error，业务码交调用方解释）。回归测试 `internal/glm/daily_score_test.go` |
-| R32 | **不模拟 App 登录来触发额度发放** | 用户设想「模拟 App 登录动作」以避免手动开 App。**实测否决**：① Web 端**无**任何额度激活接口（8 个候选全 404）；② 换 App 头访问同一接口反而 401（`member_info` Web 头 200 / App 头 401）⇒ App 走**另一套认证**（设备指纹、App 签名等），不是加 UA 就能冒充；③ App 域名 `api.chatglm.cn` 独立存在。**风险不对称**：模拟 App 登录是**跨端伪装**，风控风险比只读 Web 私有接口高一个量级，且触发额度发放正是薅羊毛特征（与 R30 同一逻辑）。**结论：手动开 App 登录一次即可**（一次性成本，零风险，零开发） |
+| R32 | ~~**不模拟 App 登录来触发额度发放**~~ **已废止（2026-12-07 上游 v2.15.2 owner 决议：逆向渠道风险由使用者自负）** | 用户设想「模拟 App 登录动作」以避免手动开 App。**实测否决**：① Web 端**无**任何额度激活接口（8 个候选全 404）；② 换 App 头访问同一接口反而 401（`member_info` Web 头 200 / App 头 401）⇒ App 走**另一套认证**（设备指纹、App 签名等），不是加 UA 就能冒充；③ App 域名 `api.chatglm.cn` 独立存在。**风险不对称**：模拟 App 登录是**跨端伪装**，风控风险比只读 Web 私有接口高一个量级，且触发额度发放正是薅羊毛特征（与 R30 同一逻辑）。**结论：手动开 App 登录一次即可**（一次性成本，零风险，零开发） |
 | R33 | **三个 chatglm 变体的模型名带上游代号后缀 `:moe_53f`；旧名保留为别名** | **实测**：6 个模型名逐个测服务端上报的 `parts[].model` —— 三个 chatglm 变体（普通/`zero` 推理/`deep_research` 沉思）**都上报 `moe_53f`**，即**同一底层模型的不同推理等级**（`moe`=MoE 架构、`53` 很可能指 5.3）；search=`ai-search`、ppt/video=`all-tools-glms-glms-v2`。故给三个变体加 `:<model>` 后缀（`glm/chatglm:moe_53f` 等），**search/ppt/video 不改**（其代号是工具标识非模型版本）。**两个必须同步的点**：① `resolveAssistant` 查表前**剥掉 `:` 后缀**（同时保留完整名查表），否则 `chatglm:moe_53f` 只能靠兜底命中；② **旧名保留为别名**，已配置旧名的客户端不断，但 `/v1/models` 只列新名。新增 `UpstreamModel()` 辅助函数。回归测试 `TestResolveAssistantStripsUpstreamSuffix` 断言带/不带后缀解析结果一致 |
 | R34 | **新增渠道必须补 go xxxSch.Run(sctx)，否则该渠道的自动签到/保活从不运行** | **2026-09-27 实测发现**：加 glm 渠道时创建了 glmSch、注册进 runtimes、设了观察者，**但漏了 Run()** ⇒ GLM 的自动签到与保活**从未执行**。危害特征：**不报错、不崩溃**，且**手工触发仍可用**（面板按钮 / RunCheckinNow 走的是另一条路径），故极难发现——用户是手工签到后才察觉。**回归测试** cmd/wild-work/scheduler_start_test.go：静态扫描「定义了 xxxSch := scheduler.New(...) 就必须有 go xxxSch.Run(」，并交叉校验 runtimes 里声明的 Scheduler 都已启动。**新增渠道清单应加一项：创建 → 注册 runtimes → 设观察者 → **go Run** → 补测试** |
 | R35 | **流式请求必须用独立的 StreamHTTP（不设 Client.Timeout）** | **2026-09-27 生产日志实证**：GLM 对话流走带 Client.Timeout 的 client，触发 context deadline exceeded **5 次**（09/26 22:42、09/27 00:03/00:09/00:12/00:18），**且无终止帧** ⇒ 客户端表现为「回答到一半停住」。根因：Go 的 Client.Timeout **覆盖整个请求生命周期（含读 body）**，对 SSE 意味着「长回答必被掐断」。**修法**（照 traework 既有模式）：Client 加 StreamHTTP *http.Client{Transport: tr}（**共用 Transport 复用连接池、但不设 Timeout**），ChatStream 改用它；main.go 两处 applyProxies 都要把 {glmUp.HTTP, glmUp.StreamHTTP} 一起传（SetTransportProxy 会**新建** Transport，只套一个会让流式漏掉代理）。**非流式 client 仍保留 Timeout**（一问一答需兜底）。回归测试 internal/glm/stream_timeout_test.go：证明流能跑过 HTTP.Timeout，且对照证明非流式仍会超时。**2026-09-29 推广到全部流式渠道**（issue #42）：此前只剩 glm/traework 有 StreamHTTP，qwenwork/qodercn/qodercom/qoder/workbuddy/ workbuddyai/oczen 的 ChatStream 全用带 Timeout 的 HTTP ⇒ 长流式同样会被掐断。现已给全部 7 个渠道补 StreamHTTP（共用 Transport、不设 Timeout，流式里 Select{StreamHTTP 非 nil 则用之}），main.go **两处** applyProxies（启动 + 面板热更新）都要把 {HTTP, BillingHTTP?, StreamHTTP} 一起传，否则只套 HTTP 会让流式漏掉代理 |
@@ -1792,3 +1792,59 @@ git tag vX.Y.Z && git push origin vX.Y.Z
   （`internal/qodercn/checkin.go:250`，今日 750 行日志噪音，每 8 分钟重试到收盘）——
   本次不动，属独立议题；② 上游 v2.13.0 的 Loomy 瞬时重试 / 千问办公动态模型 / 签到按日
   去重仍未摘（本仓 loomy/qwenwork 无账号，签到去重会吞掉本仓 09:00/09:20/21:00 后两段）。
+
+### L28 2026-12-15 对齐上游 v2.15.2 小浣熊三件套（授权链接登录 / CDP 接管 / 新手任务）
+
+- **范围（所有者「只做 P0 全部」）**：只摘上游 v2.15.2（PR #245，提交 `3b625b0f`）命中在用渠道
+  **raccoon** 的三项改动；**不整体对齐** v2.15.x（不引入 DeepAI Code / TeleAgent 两个新渠道、
+  不引入账号级出口、不引入渠道显隐等面板特性）。在用渠道 workbuddy / traework / qodercn /
+  lingxi 在 v2.14.1→v2.15.2 之间上游零改动。
+- **对齐来源说明**：本地 `upstream/master` 快照停在 2026-12-01（`292426a`），且 `http.proxy`
+  配置的代理访问 github.com 超时；本次通过 GitHub API（`api.github.com` 直连）拉取 v2.15.2
+  的 release notes、compare 与 6 个 raccoon/cdp 文件，逐个移植。后续 `git fetch` 恢复后
+  可直接核对。
+- **① 授权链接 + 粘贴回调登录**（`internal/login_raccoon/oauthlink.go`，269 行）：
+  `NewAuthorizeLink` 生成一次性 state（uuid v4）与授权页 URL（`{MainSite}/code/authorize?
+  login_source=desktop&appname=办公小浣熊客户端&state=…`，15 分钟 TTL）；`ExchangeCallback`
+  按 `raccoon.ParseCallbackURL` 校验深链、**逐字比对 state**、`POST {MainSite}
+  /api/web/auth/v1/login_with_authorization_code` 兑换（`200035` = 授权码失效）；被官方客户端
+  拦走深链时回落：接受浏览器 Cookie 里的 `xhx_token`（裸 JWT / `xhx_token=` / 整段 Cookie
+  三形态），走 `RefreshWithToken` 同一条验证链。**不依赖网关机有浏览器**（无桌面环境可用），
+  多账号各在自选浏览器实例登录互不挤登录态。**state 逐字校验是安全硬闸**：回调不校验 state
+  等于把「用别人的 code 换来的凭证写进账号库」敞开。
+- **② CDP 浏览器接管登录**：`internal/cdp/browser.go` 新增 `Attach`（`/json/version` 探测 +
+  `attached` 标记，**Close 只解引用、绝不杀用户浏览器**）、`Probe`、`OpenTab`（`Target.createTarget`）、
+  `Attached()`；`internal/login_raccoon/web.go` 抽出 `waitForRaccoonLogin` 公共轮询、新增
+  `StartBrowserLogin(endpoint)`。配置项沿用上游名 `login.comate_browser_cdp`（本仓无 comate
+  渠道，当前唯一消费方是小浣熊接管登录）；面板弹层里提示需在 config.json 填写调试地址。
+- **③ 新手任务**（`internal/raccoon/onboarding.go`，256 行）：首次电脑端/手机端登录奖励各
+  3000 分（`POST /api/web/{desktop|mobile}/v1/login/points/grant`，桌面身份头
+  `raccoon-work` + `desktop-<os>-<arch>` + `v1.1.5`，手机端 `app-android` + `v1.0.3`）；
+  `granted=false` 也算已落定（幂等）；台账**按 uid 分桶**存 `data/onboarding-raccoon.json`
+  （旧全局格式读入时丢弃）。**本仓适配**：上游 `desktopPlatform()` 与本仓 `headers.go`
+  的 `desktopPlatform(goos, goarch)` 重名 ⇒ 改名 `onboardingDesktopPlatform()` 并复用以
+  保持 R148 的含架构口径；测试期望同步改 `desktopPlatform(runtime.GOOS, runtime.GOARCH)`。
+- **app 层接线**（`internal/app/app.go`）：`completeRaccoonLogin` 拆出 `persistRaccoonLogin`
+  （三条登录路径**唯一落盘通道**，uid 统一走 `raccoon.JWTUID`——旧版 name / 新版 OIDC sub）；
+  新增 `NewRaccoonAuthorizeLink` / `SubmitRaccoonCallback` / `RaccoonOnboardingStatus` /
+  `ClaimRaccoonOnboarding` / `StartRaccoonBrowserLogin` / `GetRaccoonBrowserLoginStatus` /
+  `CancelRaccoonBrowserLogin`；路由 7 条：`POST /api/login/raccoon_link`、
+  `POST /api/login/raccoon_callback`、`POST /api/login/raccoon_browser`、
+  `GET /api/login/raccoon_browser_status`、`POST /api/login/raccoon_browser_cancel`、
+  `GET /api/raccoon/onboarding`、`POST /api/raccoon/onboarding_claim`。
+- **React 面板**（本仓 R5 用 `webui/src`，上游改的是 vanilla `web/app.js`，**手工移植**）：
+  `LoginFlow.jsx` 新增 `RaccoonModal`（授权链接/粘贴回调、接管浏览器、从客户端导入三路径 +
+  多账号互踢提示）与 `RaccoonOnboardingModal`（任务表 + 领取）；`Accounts.jsx` 小浣熊卡片加
+  「新手任务」按钮；`App.jsx` 新增 `raccoon`/`raccoonOnboarding` flow 状态与动作；
+  `render-check.mjs` 新增场景 11（14 场景全过）。
+- **决议更新**：按上游 2026-12-07 owner 决议（v2.15.2），R30（清言伙伴任务不自动化）与
+  R32（不模拟 App 登录领额度）两条红线**已废止**（逆向渠道风险由使用者自负），AGENTS.md
+  已加删除线标注。**本仓此前「不做登录奖励自动化」的边界据此解除**（新手任务即属此类）。
+- **验证**：`go build ./...`、`go vet ./...`、`go test ./... -count=1` 全绿（49 包）；
+  `npm --prefix cmd/wild-work/webui run build` + `npm run check` 14 场景通过
+  （`TestPanelAPIRouteContract` Go 62 条 / 前端 62 条，无未引用路由）。
+- **版本号**：`internal/app/app.go` 的 `Version` `2.12.2` → **`2.13.0`**（本仓自用版本）。
+- **未做/待办**：① 未用真实小浣熊账号实盘验证三条路径（授权链接需人工登录、CDP 接管需浏览器
+  调试端口、新手任务需新账号）；② qodercn 无资格账号的 `retryable` 日志噪音（L27 遗留）未动；
+  ③ 上游 v2.13.0 的签到暂停/按日去重、v2.15.0 的 DeepAI/TeleAgent/账号级出口/渠道显隐
+  仍未摘（P1 优先级，非本次范围）。

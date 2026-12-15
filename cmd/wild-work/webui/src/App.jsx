@@ -137,7 +137,7 @@ export default function App() {
   const [usageNonce, setUsageNonce] = useState(0);
   const [sinceText, setSinceText] = useState('');
   const [busy, setBusy] = useState({ refreshAll: false, checkinAll: false, refreshFees: false });
-  const [flow, setFlow] = useState({ confirm: null, pending: null, glm: null, cline: null, doubao: null, lingxi: null });
+  const [flow, setFlow] = useState({ confirm: null, pending: null, glm: null, cline: null, doubao: null, lingxi: null, raccoon: null, raccoonOnboarding: null });
 
   const [theme, toggleTheme] = useTheme();
   const knownUids = useRef(new Set());
@@ -333,9 +333,10 @@ export default function App() {
   // ④ 粘贴型（Cline）：Key 的创建动作发生在 app.cline.bot 网页里，本工具无法代劳，
   //    所以这条没有轮询/回调，只有一次「验证 + 落盘」（后端只调 /api-keys，零 token 消耗）。
   function promptLogin(channel) {
-    // 豆包 / 灵犀各有专用弹层（扫码 / 双路径），不走通用确认弹层。
+    // 豆包 / 灵犀 / 小浣熊各有专用弹层（扫码 / 双路径 / 授权链接），不走通用确认弹层。
     if (channel === 'doubao') { openDoubaoDialog(); return; }
     if (channel === 'lingxi') { promptLingxi(); return; }
+    if (channel === 'raccoon') { promptRaccoon(); return; }
     if (isPasteKey(channel)) {
       setFlow((f) => ({ ...f, cline: { key: '', err: '', busy: false } }));
       return;
@@ -490,6 +491,7 @@ export default function App() {
   // 二维码由后端向豆包 passport 申请并自己换登录态 —— 全程不需要本机浏览器/桌面客户端，
   // WSL / NAS / systemd 部署同样可用。前端只做「申请 → 1.5s 轮询 → 成功/失败」。
   const doubaoPoll = useRef(null);
+  const raccoonBrowserPoll = useRef(null);
   const doubaoTimer = useRef(null);
   function stopDoubaoPoll() { if (doubaoPoll.current) { clearInterval(doubaoPoll.current); doubaoPoll.current = null; } }
   function clearDoubaoTimer() { clearTimeout(doubaoTimer.current); doubaoTimer.current = null; }
@@ -647,6 +649,143 @@ export default function App() {
     setSid: (v) => setFlow((f) => (f.lingxi ? { ...f, lingxi: { ...f.lingxi, sid: v } } : f)),
   } : null;
 
+  // ---------- 小浣熊：授权链接 + 粘贴回调登录 / CDP 浏览器接管 / 新手任务 ----------
+  // 授权链接登录（AGENTS.md R181，上游 v2.15.2）：一次性的授权页 URL 粘到**任意浏览器实例**
+  // （无桌面环境也能用），登录后把 office-raccoon:// 深链（或浏览器 Cookie 里的 xhx_token）
+  // 粘回来提交。另有两条可选路径：CDP 接管已运行的浏览器（config login.comate_browser_cdp），
+  // 与「从客户端导入」（保留）。
+  function promptRaccoon() {
+    setFlow((f) => ({ ...f, raccoon: {
+      link: null, // 已生成的授权链接 {url, state}
+      callback: '',
+      err: '',
+      busy: false,
+      browser: null, // {state, error?, uid?, nickname?} 浏览器接管登录状态
+      browserBusy: false,
+    } }));
+  }
+
+  function closeRaccoon() {
+    const b = flow.raccoon && flow.raccoon.browser;
+    if (b && b.state === 'pending') {
+      api('/api/login/raccoon_browser_cancel', {}).catch(() => {});
+    }
+    setFlow((f) => ({ ...f, raccoon: null }));
+  }
+
+  async function newRaccoonLink() {
+    setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, err: '', busy: true } } : f));
+    try {
+      const r = await api('/api/login/raccoon_link', {});
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, link: { url: r.url, state: r.state }, busy: false } } : f));
+    } catch (e) {
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, busy: false, err: e.message || '生成授权链接失败' } } : f));
+    }
+  }
+
+  async function submitRaccoonCallback(raw) {
+    const cb = (raw || '').trim();
+    if (!cb) {
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, err: '请粘贴登录后跳转的 office-raccoon:// 回调地址，或浏览器 Cookie 里的 xhx_token 值' } } : f));
+      return;
+    }
+    setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, busy: true, err: '' } } : f));
+    try {
+      const r = await api('/api/login/raccoon_callback', { callback: cb });
+      setFlow((f) => ({ ...f, raccoon: null }));
+      toast(`小浣熊账号已添加${r && r.uid ? ' ' + r.uid : ''}`);
+      await loadState();
+      refreshFees();
+    } catch (e) {
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, busy: false, err: e.message || '提交失败' } } : f));
+    }
+  }
+
+  async function startRaccoonBrowser() {
+    setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, err: '', browserBusy: true } } : f));
+    try {
+      const st = await api('/api/login/raccoon_browser', {});
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, browser: st, browserBusy: false } } : f));
+      // 轮询登录状态（接管用户已在跑的浏览器，用户在其标签页里登录，完成后由
+      // 状态接口回传成功 —— 不经 /api/state 的 login_busy 那条链）。
+      if (raccoonBrowserPoll.current) clearInterval(raccoonBrowserPoll.current);
+      raccoonBrowserPoll.current = setInterval(async () => {
+        try {
+          const s2 = await api('/api/login/raccoon_browser_status');
+          setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, browser: s2 } } : f));
+          if (s2.state !== 'pending') {
+            clearInterval(raccoonBrowserPoll.current);
+            raccoonBrowserPoll.current = null;
+            if (s2.state === 'success') {
+              toast(`小浣熊账号已添加${s2.uid ? ' ' + s2.uid : ''}`);
+              await loadState();
+              refreshFees();
+            }
+          }
+        } catch (e) { /* 忽略轮询错误 */ }
+      }, 2000);
+    } catch (e) {
+      setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, browserBusy: false, err: e.message || '启动浏览器登录失败' } } : f));
+    }
+  }
+
+  async function cancelRaccoonBrowser() {
+    try { await api('/api/login/raccoon_browser_cancel', {}); } catch (e) { /* 忽略 */ }
+    if (raccoonBrowserPoll.current) { clearInterval(raccoonBrowserPoll.current); raccoonBrowserPoll.current = null; }
+    setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, browser: null, browserBusy: false } } : f));
+  }
+
+  const raccoonView = flow.raccoon ? {
+    ...flow.raccoon,
+    setCallback: (v) => setFlow((f) => (f.raccoon ? { ...f, raccoon: { ...f.raccoon, callback: v } } : f)),
+    newLink: newRaccoonLink,
+    submitCallback: () => submitRaccoonCallback(flow.raccoon.callback),
+    startBrowser: startRaccoonBrowser,
+    cancelBrowser: cancelRaccoonBrowser,
+  } : null;
+
+  // 新手任务（首次电脑端/手机端登录奖励，各 3000 分）：只读本地台账 + 领取。
+  function openRaccoonOnboarding(uid) {
+    setFlow((f) => ({ ...f, raccoonOnboarding: { uid, status: null, err: '', busy: '', loading: true } }));
+    (async () => {
+      try {
+        const st = await api(`/api/raccoon/onboarding?uid=${encodeURIComponent(uid)}`);
+        setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, status: st, loading: false } } : f));
+      } catch (e) {
+        setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, loading: false, err: e.message || '读取失败' } } : f));
+      }
+    })();
+  }
+
+  function closeRaccoonOnboarding() {
+    setFlow((f) => ({ ...f, raccoonOnboarding: null }));
+  }
+
+  async function claimRaccoonOnboarding(uid, taskKey) {
+    setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, busy: taskKey, err: '' } } : f));
+    try {
+      const r = await api('/api/raccoon/onboarding_claim', { uid, task_key: taskKey });
+      toast(r && r.granted ? `已领取 ${r.points} 分` : '该奖励早已领取（幂等）');
+      // 刷新任务状态
+      try {
+        const st = await api(`/api/raccoon/onboarding?uid=${encodeURIComponent(uid)}`);
+        setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, status: st, busy: '' } } : f));
+      } catch (e) {
+        setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, busy: '' } } : f));
+      }
+      await loadState();
+      refreshFees();
+    } catch (e) {
+      setFlow((f) => (f.raccoonOnboarding ? { ...f, raccoonOnboarding: { ...f.raccoonOnboarding, busy: '', err: e.message || '领取失败' } } : f));
+    }
+  }
+
+  const raccoonOnboardingView = flow.raccoonOnboarding ? {
+    ...flow.raccoonOnboarding,
+    close: closeRaccoonOnboarding,
+    claim: claimRaccoonOnboarding,
+  } : null;
+
   // 账号卡片「⟳ 重登」的路由：各渠道补号形态不同，统一在这里分流。
   // 不走通用确认弹层的两个渠道（豆包扫码 / 灵犀双路径）必须单独路由，
   // 否则会弹出一个只能「登录」、没有扫码/粘贴入口的通用确认框。
@@ -654,6 +793,7 @@ export default function App() {
     if (g === 'glm') { startGLMLogin(); return; }
     if (g === 'doubao') { openDoubaoDialog(); return; }
     if (g === 'lingxi') { promptLingxi(); return; }
+    if (g === 'raccoon') { promptRaccoon(); return; }
     startLogin(g);
   }
 
@@ -663,6 +803,7 @@ export default function App() {
     clearTimeout(glmTimer.current);
     stopDoubaoPoll();
     clearDoubaoTimer();
+    if (raccoonBrowserPoll.current) { clearInterval(raccoonBrowserPoll.current); raccoonBrowserPoll.current = null; }
   }, []);
 
   const glmView = flow.glm ? {
@@ -694,6 +835,7 @@ export default function App() {
     restartDoubaoQr: () => startDoubaoQr(),
     cancelDoubao: () => closeDoubaoDialog(true),
     closeLingxi, relogin,
+    promptRaccoon, closeRaccoon, openRaccoonOnboarding,
     busy,
   }), [state, flow.confirm, busy]);
   actionsRef.current = actions;
@@ -793,7 +935,7 @@ export default function App() {
                     catch (e) { toast(e.message); }
                   }} />
       ) : null}
-      <LoginFlow flow={{ ...flow, glm: glmView, cline: clineView, doubao: doubaoView, lingxi: lingxiView }} actions={{
+      <LoginFlow flow={{ ...flow, glm: glmView, cline: clineView, doubao: doubaoView, lingxi: lingxiView, raccoon: raccoonView, raccoonOnboarding: raccoonOnboardingView }} actions={{
         closeConfirm: () => setFlow((f) => ({ ...f, confirm: null })),
         confirmLogin: () => flow.confirm && startLogin(flow.confirm.channel),
         confirmImport: () => flow.confirm && importLocal(flow.confirm.channel),
@@ -803,6 +945,9 @@ export default function App() {
         restartDoubaoQr: () => startDoubaoQr(),
         cancelDoubao: () => closeDoubaoDialog(true),
         closeLingxi,
+        closeRaccoonOnboarding,
+        claimRaccoonOnboarding,
+        importRaccoon: () => { setFlow((f) => ({ ...f, raccoon: null })); importLocal('raccoon'); },
       }} />
       <Confirm open={!!confirmBox} msg={confirmBox && confirmBox.msg}
                onOk={() => { const fn = confirmBox.onOk; setConfirmBox(null); fn(); }}

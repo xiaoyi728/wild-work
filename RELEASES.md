@@ -2099,3 +2099,36 @@ Cline 上游免费池的 ID 自带命名空间（`cline-free/*`），此前对�
 - `web_field_contract_test.go` 把 `repair_tool_pairing` 加进面板读取字段表（Go 侧漏发 ⇒ 开关恒显示「开」的静默错）。
 - `go build ./...` / `go vet ./...` / `go test ./... -count=1`（55 包）全绿；`npm --prefix cmd/wild-work/webui run build` + `npm run check`（13 场景）通过。
 - **实盘**：造一条悬空 tool_call 历史打 `/v1/chat/completions`，日志 `tool pairing repaired platform=workbuddy model=… dangling=1 orphan=0 moved=1` 且上游正常出流；`POST /api/account/resource_detail` 回 qodercn 逐包明细（各带 `expire_at`）。
+
+---
+
+# wild-work v2.13.0
+
+对齐上游 `v2.15.2`（PR #245，提交 `3b625b0f`）中命中在用渠道 **小浣熊（raccoon）** 的三项改动（**不整体对齐** v2.15.x；不引入 DeepAI Code / TeleAgent / 账号级出口 / 渠道显隐等）。上游 v2.14.1→v2.15.2 之间 workbuddy / traework / qodercn / lingxi 零改动。
+
+## 🦝 小浣熊三项
+
+1. **授权链接 + 粘贴回调登录** —— 面板生成一次性 state 与授权页 URL（15 分钟 TTL），复制到**任意浏览器实例**打开登录（无桌面环境可用），把 `office-raccoon://auth/callback?code=…` 深链粘回提交；被官方客户端拦走时直接贴浏览器 Cookie 里的 `xhx_token` 值亦可。`state` 逐字校验（安全硬闸），`code` 单次有效（`200035` 识别）。多账号各用独立浏览器实例登录，互不挤登录态。文件 `internal/login_raccoon/oauthlink.go`。
+2. **CDP 浏览器接管登录** —— `internal/cdp` 新增 `Attach`（`/json/version` 探测、`attached` 标记：**Close 只解引用、绝不杀用户浏览器**）、`Probe`、`OpenTab`、`Attached()`；`internal/login_raccoon/web.go` 抽出 `waitForRaccoonLogin` 公共轮询并新增 `StartBrowserLogin(endpoint)`。配置项 `login.comate_browser_cdp`（沿用上游名，当前唯一消费方为小浣熊）。
+3. **新手任务** —— 首次电脑端 / 手机端登录奖励（各 3000 分，`POST /api/web/{desktop|mobile}/v1/login/points/grant`），幂等（`granted=false` 也算已落定），台账按 uid 分桶存 `data/onboarding-raccoon.json`。文件 `internal/raccoon/onboarding.go`。
+
+## 🔌 接线
+
+- `internal/app/app.go`：`completeRaccoonLogin` 拆出唯一落盘通道 `persistRaccoonLogin`（uid 统一走 `raccoon.JWTUID`）；新增 7 条路由：`POST /api/login/raccoon_link`、`POST /api/login/raccoon_callback`、`POST /api/login/raccoon_browser`、`GET /api/login/raccoon_browser_status`、`POST /api/login/raccoon_browser_cancel`、`GET /api/raccoon/onboarding`、`POST /api/raccoon/onboarding_claim`。
+- `internal/config/config.go`：新增 `login.comate_browser_cdp`；`config.example.json` 同步。
+
+## 🎨 面板（React）
+
+- 小浣熊专用弹层：授权链接 / 粘贴回调 / 接管本机浏览器登录 / 从客户端导入 四入口 + 多账号互踢提示。
+- 账号卡片（raccoon）新增「新手任务」按钮与任务弹层（逐条领取、已领取不再显示领取按钮）。
+- `render-check.mjs` 新增场景 11（共 14 场景通过）。
+
+## 🧾 决议
+
+- 按上游 2026-12-07 owner 决议（v2.15.2），R30（清言伙伴任务不自动化）与 R32（不模拟 App 登录领额度）两条红线**已废止**（逆向渠道风险由使用者自负），AGENTS.md 已加删除线标注。
+
+## ✅ 验证
+
+- `go build ./...`、`go vet ./...`、`go test ./... -count=1` 全绿（49 包）。
+- `npm --prefix cmd/wild-work/webui run build` + `npm run check` 14 场景通过；Go 路由 62 条 / 前端引用 62 条（无未引用路由）。
+- 版本号 `2.12.2` → **`2.13.0`**。

@@ -391,6 +391,40 @@ try {
   results.push({ name: '豆包 / 灵犀弹层', visible: visibleControls(lfHtml).length, missing: v10 });
   if (v10.length) console.error(`✗ 豆包 / 灵犀弹层：${v10.join('；')}`);
   else console.log('✓ 豆包扫码/手工 Cookie 与灵犀双路径入口、限制文案、二维码失败降级均通过');
+
+  // 11) 小浣熊专用弹层（2026-12-15，R181 上游 v2.15.2）：
+  //     授权链接 + 粘贴回调 / CDP 浏览器接管 / 导入 / 新手任务三条路径都必须可达。
+  const rcFlow = {
+    confirm: null, pending: null, glm: null, cline: null, doubao: null, lingxi: null,
+    raccoon: {
+      link: { url: 'https://xiaohuanxiong.com/code/authorize?login_source=desktop&appname=办公小浣熊客户端&state=st1', state: 'st1' },
+      callback: '', err: '', busy: false, browser: null, browserBusy: false,
+    },
+    raccoonOnboarding: {
+      uid: 'default', loading: false, err: '', busy: '',
+      status: {
+        total: 6000, unclaimed: 1,
+        tasks: [
+          { key: 'desktop_login_grant', title: '首次电脑端登录奖励', points: 3000, done: true },
+          { key: 'mobile_login_grant', title: '首次手机端登录奖励', points: 3000, done: false },
+        ],
+      },
+    },
+  };
+  const rcHtml = renderToStaticMarkup(React.createElement(LoginFlow, { flow: rcFlow, actions: stubActions }));
+  const v11 = [];
+  const rcIds = ['raccoonOverlay', 'btnRaccoonNewLink', 'raccoonLinkInput', 'btnRaccoonCopyLink',
+    'raccoonCallbackInput', 'btnRaccoonSubmit', 'btnRaccoonBrowser', 'btnRaccoonImport',
+    'btnRaccoonClose', 'raccoonOnboardingOverlay', 'btnClaim_mobile_login_grant',
+    'btnRaccoonOnboardingClose'];
+  for (const id of rcIds) if (!new RegExp(`id="${id}"`).test(rcHtml)) v11.push(`#${id} 没渲染`);
+  if (!/一次性授权页 URL/.test(rcHtml)) v11.push('缺少「一次性授权页 URL」说明');
+  if (!/每个浏览器实例只保留一个小浣熊登录态/.test(rcHtml)) v11.push('缺少多账号互踢说明');
+  if (!/首次电脑端登录奖励/.test(rcHtml)) v11.push('新手任务缺电脑端任务行');
+  if (/id="btnClaim_desktop_login_grant"/.test(rcHtml)) v11.push('已领取的任务不该再渲染领取按钮');
+  results.push({ name: '小浣熊弹层', visible: visibleControls(rcHtml).length, missing: v11 });
+  if (v11.length) console.error(`✗ 小浣熊弹层：${v11.join('；')}`);
+  else console.log('✓ 小浣熊授权链接+回调 / 浏览器接管 / 导入 / 新手任务入口与限制文案均通过');
 } finally {
   await server.close();
 }
